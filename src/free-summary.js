@@ -185,5 +185,6 @@ async function recentWeeks(limit = 8) {
   return data;
 }
 
-// weekRows is exported for scripts that check which rows the summary keeps.
-module.exports = { runWeeklyFreeSummary, dueWeek, buildEmail, csvField, recentWeeks, weekRows };
+// weekRows is exported for scripts that check which rows the summary keeps;
+// internalEmails, archetypeNames and arizonaDate are shared with HQ.
+module.exports = { runWeeklyFreeSummary, dueWeek, buildEmail, csvField, recentWeeks, weekRows, internalEmails, archetypeNames, arizonaDate };

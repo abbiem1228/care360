@@ -1,6 +1,7 @@
 const express  = require('express');
 const router   = express.Router();
 const supabase = require('../db/client');
+const freeSummary = require('../free-summary');
 
 // This is the one place that deliberately looks across accounts, so it
 // uses the service client rather than the signed in user's connection.
@@ -10,6 +11,8 @@ const OWNER = (process.env.OWNER_EMAIL || process.env.ADMIN_EMAIL || '').toLower
 
 // No plan has a size limit, so leader count never flags an account.
 const ORG_CEILING    = 3;   // distinct client organizations on a single account
+
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function requireOwner(req, res, next) {
   const email = req.session && req.session.email ? req.session.email.toLowerCase() : null;
@@ -104,7 +107,15 @@ router.get('/', requireOwner, async (req, res) => {
   const newThisMonth = counted.filter(r => new Date(r.created_at) > monthAgo).length;
   const dormant   = counted.filter(r => r.plan === 'trial' && r.leaders === 0).length;
 
-  res.send(hqPage({ rows, total, trials, paying, newThisMonth, dormant }));
+  let freeElement;
+  try {
+    freeElement = freeElementStats(await freeElementRows());
+  } catch (e) {
+    console.error('HQ free Element Profile section failed:', e.message);
+    freeElement = { failed: true };
+  }
+
+  res.send(hqPage({ rows, total, trials, paying, newThisMonth, dormant, freeElement }));
 });
 
 // ══════════════════════════════════════════════════════════════
@@ -145,15 +156,15 @@ function productFor(r) {
 function hqPage(d) {
   const rows = d.rows.map(r => {
     const flags = flagsFor(r).map(([k, label]) => `<span class="flag flag-${k}">${label}</span>`).join(' ');
-    const email = r.users.length ? r.users[0].email : '<span style="color:#c9c9c9">no user</span>';
+    const email = r.users.length ? esc(r.users[0].email) : '<span style="color:#c9c9c9">no user</span>';
     const [productKey, productLabel] = productFor(r);
     return `<tr>
       <td>
-        <div class="acct">${r.name}</div>
+        <div class="acct">${esc(r.name)}</div>
         <div class="acct-email">${email}</div>
       </td>
       <td><span class="product product-${productKey}">${productLabel}</span></td>
-      <td><span class="plan plan-${r.plan}">${r.plan}</span>${r.is_coach ? ' <span class="plan plan-coach">coach</span>' : ''}${r.is_internal ? ' <span class="plan plan-coach" title="Not counted in the totals above">house</span>' : ''}</td>
+      <td><span class="plan plan-${esc(r.plan)}">${esc(r.plan)}</span>${r.is_coach ? ' <span class="plan plan-coach">coach</span>' : ''}${r.is_internal ? ' <span class="plan plan-coach" title="Not counted in the totals above">house</span>' : ''}</td>
       <td>${fmt(r.created_at)}</td>
       <td class="num">${r.surveys}</td>
       <td class="num">${r.leaders}<div class="sub-num">${r.activeLeaders} active</div></td>
@@ -172,7 +183,51 @@ function hqPage(d) {
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>HQ | CARE 360</title>
 <link rel="icon" type="image/svg+xml" href="/img/care-mark.svg"/>
-<style>
+${HQ_STYLE}</head><body>
+
+${hqTop()}
+
+<div class="wrap">
+  <div class="h1">accounts.</div>
+  <p class="lede">Everyone using care 360, and how far they have actually got. Metadata only, no feedback content.</p>
+
+  <div class="stats">
+    <div class="stat"><div class="stat-n">${d.total}</div><div class="stat-l">Total accounts</div></div>
+    <div class="stat"><div class="stat-n">${d.paying}</div><div class="stat-l">Paying</div></div>
+    <div class="stat"><div class="stat-n">${d.trials}</div><div class="stat-l">On trial</div></div>
+    <div class="stat"><div class="stat-n">${d.newThisMonth}</div><div class="stat-l">New in 30 days</div></div>
+    <div class="stat"><div class="stat-n" style="color:var(--clay)">${d.dormant}</div><div class="stat-l">Trials not started</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">All accounts</div>
+    <table>
+      <thead><tr>
+        <th>Account</th><th>Product</th><th>Plan</th><th>Signed up</th>
+        <th class="num">Surveys</th><th class="num">Leaders</th><th class="num">Orgs</th><th class="num">Reports</th>
+        <th class="num">EP Teams</th><th class="num">EP People</th><th class="num">EP Assessments</th><th class="num">EP Roles</th>
+        <th>Last activity</th><th>Flags</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+
+    <div class="legend">
+      <strong>Not started</strong> is a trial that signed up but never added a leader. Worth a follow up email.<br/>
+      <strong>Ran a report</strong> is a trial that completed a full 360. The best conversion conversation you will get.<br/>
+      <strong>Multiple orgs</strong> means the account is running 360s for more than ${ORG_CEILING - 1} client organizations, which may mean a coach or consultant who belongs on coach pricing.<br/>
+      <strong>Product</strong> is read straight from the account's real has_care360/has_element_profile flags, not the Plan badge: <strong>Bundle</strong> has both, <strong>CARE 360</strong> and <strong>Element Profile</strong> have just the one. The four EP columns are that product's real team, people, completed-assessment, and role counts, zero for any account that doesn't have it.
+    </div>
+  </div>
+
+  ${freeElementCard(d.freeElement)}
+</div>
+
+</body></html>`;
+}
+
+// ── Shared HQ page parts ─────────────────────────────────────
+
+const HQ_STYLE = `<style>
 @import url('https://fonts.googleapis.com/css2?family=EB+Garamond:wght@400;500;600&family=Noto+Sans:wght@400;500;600;700&display=swap');
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{--ink:#30383B;--clay:#A9633D;--clay-dark:#925433;--clay-tint:#F7ECE5;--ochre:#A87B2C;--ochre-light:#E3C785;--ochre-tint:#FBF5E6;--ochre-line:#EEDFB8;--sage:#7C8863;--sage-tint:#EEF1E8;--danger:#A94442;--danger-tint:#FBEFED;--sand:#D9CBB2;--cream:#F7F3EA;--wash:#FAF8F4;--warm:#EDE8DF;--grey:#637074;--line:rgba(48,56,59,0.09);--line-strong:rgba(48,56,59,0.18);--shadow:0 1px 2px rgba(48,56,59,0.04),0 2px 10px rgba(48,56,59,0.04);--shadow-lift:0 2px 4px rgba(48,56,59,0.05),0 14px 32px rgba(48,56,59,0.09);--ease:cubic-bezier(.2,.7,.2,1)}
@@ -225,55 +280,189 @@ tbody tr:hover td{background:var(--wash)}
 .flag-cold{background:#E9E6E0;color:var(--grey)}
 .flag-warm{background:var(--sage-tint);color:#56603F}
 .legend{margin-top:20px;font-size:13px;color:var(--grey);line-height:1.9}
-@media(max-width:800px){.top{padding:0 16px;gap:14px}.wrap{padding:28px 16px}td,th{padding:8px}}
-</style></head><body>
+a.stat{display:block}
+.card + .card{margin-top:20px}
+.card-head{display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+.card-head .card-title{margin-bottom:0}
+.card-link{color:var(--clay);font-size:13.5px;font-weight:500}
+.card-link:hover{text-decoration:underline;text-underline-offset:4px}
+.notice{background:var(--danger-tint);border:1px solid #F1D3CF;color:var(--danger);border-radius:14px;padding:12px 16px}
+.muted{color:var(--grey)}
+.yes{background:var(--sage-tint);color:#56603F}
+.no{background:#E9E6E0;color:var(--grey)}
+@media(max-width:800px){.top{padding:12px 16px;gap:6px 14px;height:auto;flex-wrap:wrap}.top-spacer{flex-basis:100%;height:0}.wrap{padding:28px 16px}td,th{padding:8px}}
+</style>`;
 
-<div class="top">
+function hqTop() {
+  return `<div class="top">
   <div class="top-logo">
     <img class="top-mark" src="/img/care-mark.svg" alt=""/>
     <span class="top-brand">care 360</span>
   </div>
-  <span class="top-tag">HQ</span>
+  <a href="/hq" class="top-tag">HQ</a>
   <div class="top-spacer"></div>
+  <a href="/hq/free-element" class="top-link">Free Element</a>
+  <a href="/hq/free-summary" class="top-link">Weekly summary</a>
+  <a href="/hq/retention" class="top-link">Retention</a>
   <a href="/admin" class="top-link">Back to surveys</a>
   <a href="/signout" class="top-link">Sign out</a>
-</div>
+</div>`;
+}
 
-<div class="wrap">
-  <div class="h1">accounts.</div>
-  <p class="lede">Everyone using care 360, and how far they have actually got. Metadata only, no feedback content.</p>
+// ── Free Element Profile ─────────────────────────────────────
+// Everyone who took the free assessment at /free, newest first. House
+// logins (accounts.is_internal) are left out, the same way the weekly
+// summary leaves them out. Anyone whose email is also a login on an
+// account gets that account's name next to them.
 
-  <div class="stats">
-    <div class="stat"><div class="stat-n">${d.total}</div><div class="stat-l">Total accounts</div></div>
-    <div class="stat"><div class="stat-n">${d.paying}</div><div class="stat-l">Paying</div></div>
-    <div class="stat"><div class="stat-n">${d.trials}</div><div class="stat-l">On trial</div></div>
-    <div class="stat"><div class="stat-n">${d.newThisMonth}</div><div class="stat-l">New in 30 days</div></div>
-    <div class="stat"><div class="stat-n" style="color:var(--clay)">${d.dormant}</div><div class="stat-l">Trials not started</div></div>
-  </div>
+async function freeElementRows() {
+  const [house, names, { data: accounts, error: accountsError }, { data: users, error: usersError }] = await Promise.all([
+    freeSummary.internalEmails(),
+    freeSummary.archetypeNames(),
+    supabase.from('accounts').select('id, name'),
+    supabase.from('account_users').select('account_id, email')
+  ]);
+  if (accountsError) throw accountsError;
+  if (usersError) throw usersError;
+  const accountName = Object.fromEntries((accounts || []).map(a => [a.id, a.name]));
+  const accountsByEmail = {};
+  (users || []).forEach(u => {
+    const email = (u.email || '').toLowerCase();
+    const name = accountName[u.account_id];
+    if (!email || !name) return;
+    (accountsByEmail[email] = accountsByEmail[email] || new Set()).add(name);
+  });
 
-  <div class="card">
-    <div class="card-title">All accounts</div>
-    <table>
-      <thead><tr>
-        <th>Account</th><th>Product</th><th>Plan</th><th>Signed up</th>
-        <th class="num">Surveys</th><th class="num">Leaders</th><th class="num">Orgs</th><th class="num">Reports</th>
-        <th class="num">EP Teams</th><th class="num">EP People</th><th class="num">EP Assessments</th><th class="num">EP Roles</th>
-        <th>Last activity</th><th>Flags</th>
-      </tr></thead>
-      <tbody>${rows}</tbody>
-    </table>
+  const rows = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase.from('free_assessments')
+      .select('created_at, email, first_name, archetype_key, marketing_opt_in')
+      .order('created_at', { ascending: false }).range(from, from + 999);
+    if (error) throw error;
+    for (const r of data) {
+      const email = (r.email || '').toLowerCase();
+      if (house.has(email)) continue;
+      rows.push({
+        created_at: r.created_at,
+        email: r.email,
+        first_name: r.first_name,
+        archetype: names[r.archetype_key] || r.archetype_key,
+        opted_in: !!r.marketing_opt_in,
+        account: accountsByEmail[email] ? [...accountsByEmail[email]].join(', ') : ''
+      });
+    }
+    if (data.length < 1000) return rows;
+  }
+}
 
-    <div class="legend">
-      <strong>Not started</strong> is a trial that signed up but never added a leader. Worth a follow up email.<br/>
-      <strong>Ran a report</strong> is a trial that completed a full 360. The best conversion conversation you will get.<br/>
-      <strong>Multiple orgs</strong> means the account is running 360s for more than ${ORG_CEILING - 1} client organizations, which may mean a coach or consultant who belongs on coach pricing.<br/>
-      <strong>Product</strong> is read straight from the account's real has_care360/has_element_profile flags, not the Plan badge: <strong>Bundle</strong> has both, <strong>CARE 360</strong> and <strong>Element Profile</strong> have just the one. The four EP columns are that product's real team, people, completed-assessment, and role counts, zero for any account that doesn't have it.
+// People are counted once by email, however many times they took it.
+// Opted in counts anyone who opted in on any of their takes.
+function freeElementStats(rows) {
+  const monthAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  const people = new Set(), optedIn = new Set(), withAccount = new Set();
+  rows.forEach(r => {
+    const email = (r.email || '').toLowerCase();
+    people.add(email);
+    if (r.opted_in) optedIn.add(email);
+    if (r.account) withAccount.add(email);
+  });
+  return {
+    people: people.size,
+    last30: rows.filter(r => new Date(r.created_at).getTime() > monthAgo).length,
+    optedIn: optedIn.size,
+    withAccount: withAccount.size,
+    recent: rows.slice(0, 10),
+    total: rows.length
+  };
+}
+
+const arizonaTime = iso => new Date(iso).toLocaleString('en-US', { timeZone: 'America/Phoenix', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+function freeElementTable(rows) {
+  if (!rows.length) return '<p class="muted">No one has taken the free assessment yet.</p>';
+  return `<table>
+      <thead><tr><th>Taken (Arizona)</th><th>Name</th><th>Email</th><th>Archetype</th><th>Opted in</th><th>Account</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td style="white-space:nowrap">${esc(arizonaTime(r.created_at))}</td>
+        <td>${r.first_name ? esc(r.first_name) : '<span class="muted">none given</span>'}</td>
+        <td>${esc(r.email)}</td>
+        <td>${esc(r.archetype)}</td>
+        <td><span class="plan ${r.opted_in ? 'yes' : 'no'}">${r.opted_in ? 'yes' : 'no'}</span></td>
+        <td>${r.account ? esc(r.account) : ''}</td>
+      </tr>`).join('')}</tbody>
+    </table>`;
+}
+
+function freeElementCard(f) {
+  if (!f || f.failed) {
+    return `<div class="card">
+    <div class="card-title">free element profile</div>
+    <div class="notice">The free Element Profile numbers could not load just now. Everything else on this page is current. Try again in a minute.</div>
+  </div>`;
+  }
+  return `<div class="card">
+    <div class="card-head">
+      <div class="card-title">free element profile</div>
+      <a href="/hq/free-element" class="card-link">See everyone</a>
     </div>
+    <div class="stats">
+      <div class="stat"><div class="stat-n">${f.people}</div><div class="stat-l">People who took it</div></div>
+      <div class="stat"><div class="stat-n">${f.last30}</div><div class="stat-l">Taken in 30 days</div></div>
+      <div class="stat"><div class="stat-n">${f.optedIn}</div><div class="stat-l">Opted in</div></div>
+      <div class="stat"><div class="stat-n">${f.withAccount}</div><div class="stat-l">Also have an account</div></div>
+    </div>
+    ${freeElementTable(f.recent)}
+  </div>`;
+}
+
+const FREE_ELEMENT_PAGE_LIMIT = 500;
+
+function freeElementPage(rows) {
+  const shown = rows.slice(0, FREE_ELEMENT_PAGE_LIMIT);
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Free Element | HQ</title>
+<link rel="icon" type="image/svg+xml" href="/img/care-mark.svg"/>
+${HQ_STYLE}</head><body>
+${hqTop()}
+<div class="wrap">
+  <div class="h1">free element profile.</div>
+  <p class="lede">Everyone who took the free assessment, newest first. House logins are left out. Times are Arizona time.</p>
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">${rows.length > shown.length ? `latest ${shown.length} of ${rows.length}` : `all ${rows.length}`}</div>
+      <a href="/hq/free-element.csv" class="card-link">Download CSV of all ${rows.length}</a>
+    </div>
+    ${freeElementTable(shown)}
   </div>
 </div>
-
 </body></html>`;
 }
+
+router.get('/free-element', requireOwner, async (req, res) => {
+  try {
+    res.send(freeElementPage(await freeElementRows()));
+  } catch (e) {
+    console.error('Free Element page failed:', e.message);
+    res.status(500).send('Could not load the free Element Profile list right now.');
+  }
+});
+
+router.get('/free-element.csv', requireOwner, async (req, res) => {
+  try {
+    const rows = await freeElementRows();
+    const csv = [['date', 'email', 'first name', 'archetype', 'opted in', 'account'], ...rows.map(r => [
+      freeSummary.arizonaDate(r.created_at), r.email, r.first_name, r.archetype, r.opted_in ? 'yes' : 'no', r.account
+    ])].map(cols => cols.map(freeSummary.csvField).join(',')).join('\r\n') + '\r\n';
+    const today = freeSummary.arizonaDate(new Date());
+    res.set('Content-Type', 'text/csv; charset=utf-8');
+    res.set('Content-Disposition', `attachment; filename="free-element-profile-${today}.csv"`);
+    res.send(csv);
+  } catch (e) {
+    console.error('Free Element CSV failed:', e.message);
+    res.status(500).send('Could not build the free Element Profile CSV right now.');
+  }
+});
 
 // ── Data retention: review and approve ───────────────────────
 // Lists every product that's ended, with a dry run of exactly what
@@ -376,8 +565,6 @@ router.post('/retention/delete', requireOwner, async (req, res) => {
 // Shows the weeks sent so far, and sends the latest week by hand. It
 // still goes out only once per week: pressing it after the Monday
 // email has gone just says so.
-
-const freeSummary = require('../free-summary');
 
 function freeSummaryPage(weeks, flash) {
   const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
